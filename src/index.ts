@@ -15,11 +15,19 @@ interface RecipeContext {
       dataBindings: Array<{ alias: string }>;
       orderBindings: Array<{ alias: string; enumValues?: string[] }>;
     } | null;
-    getDataBindingsWithValues(id: string): Array<{ alias: string; category?: string; value: unknown }>;
+    getDataBindingsWithValues(id: string): Array<{
+      alias: string;
+      category?: string;
+      value: unknown;
+      deviceId?: string;
+      key?: string;
+    }>;
+    getByZone(zoneId: string): Array<{ id: string; enabled?: boolean }>;
     executeOrder(equipmentId: string, alias: string, value: unknown): Promise<void>;
   };
   zoneManager: {
     getById(id: string): { id: string; name: string } | null;
+    getDescendantIds(id: string): string[];
   };
   zoneAggregator: {
     getByZoneId(zoneId: string): {
@@ -113,6 +121,52 @@ interface BrightnessSlot {
 // ============================================================
 // Helpers
 // ============================================================
+
+/** Join a device id + data key into a stable motion-source identity. */
+export function motionSourceKey(deviceId: string, key: string): string {
+  return `${deviceId} ${key}`;
+}
+
+/**
+ * A raw motion/occupancy value that indicates active presence. Mirrors the
+ * representations the core aggregator treats as "motion active".
+ */
+export function isMotionActive(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  const s = String(value).trim().toLowerCase();
+  return s === "true" || s === "on" || s === "1" || s === "occupied" || s === "detected";
+}
+
+/**
+ * Resolve the (deviceId, key) of every motion data binding feeding the recipe's
+ * zone and its descendants. The failsafe is reset on each *raw* impulse from
+ * these sources (`device.data.updated`, which fires per message), not on the
+ * zone-aggregated motion value — with several PIRs OR-ed together the zone
+ * stays `true` without emitting a change while a person is active, which would
+ * otherwise let the max-on failsafe fire mid-presence. A genuinely stuck/dead
+ * sensor stops emitting impulses, so the failsafe still catches it.
+ */
+export function resolveMotionSources(ctx: RecipeContext, zoneId: string): Set<string> {
+  const sources = new Set<string>();
+  let zoneIds: string[];
+  try {
+    zoneIds = ctx.zoneManager.getDescendantIds(zoneId);
+  } catch {
+    zoneIds = [zoneId];
+  }
+  for (const zid of zoneIds) {
+    for (const eq of ctx.equipmentManager.getByZone(zid)) {
+      if (eq.enabled === false) continue;
+      for (const b of ctx.equipmentManager.getDataBindingsWithValues(eq.id)) {
+        if (b.category === "motion" && b.deviceId && b.key) {
+          sources.add(motionSourceKey(b.deviceId, b.key));
+        }
+      }
+    }
+  }
+  return sources;
+}
 
 function normalizeLights(params: Record<string, unknown>): string[] {
   if (Array.isArray(params.lights)) {
@@ -516,6 +570,15 @@ export function createRecipe(): RecipeDefinition {
       let lastKnownLightOn = lightsOnByRecipe;
       /** Grace period: ignore light-off echoes for 5s after the recipe itself sends a turnOff */
       let turnOffGraceUntil = 0;
+      /** Set by the max-on failsafe: a PIR stuck on keeps every zone event saying
+       *  "motion", so the 5 s grace alone only delayed the relight (and did not
+       *  cover the failsafe's own OFF echo: lightsOnByRecipe is already false
+       *  when the zone path reaches the grace check). Held until the zone reports
+       *  no motion, another sensor sees somebody, or a button press. */
+      let failsafeLatched = false;
+      /** (deviceId, key) of the motion sensors feeding this zone — resolved once
+       *  at start. Each raw impulse from these resets the failsafe. */
+      const motionSources = maxOnDurationMs !== null ? resolveMotionSources(ctx, zoneId) : new Set<string>();
       /** Defence flag: set by stop(), checked by all event handlers to prevent orphaned execution */
       let stopped = false;
 
@@ -692,6 +755,7 @@ export function createRecipe(): RecipeDefinition {
       }
 
       function turnOffFailsafe(): void {
+        failsafeLatched = true;
         lightsOnByRecipe = false;
         lastKnownLightOn = false;
         turnOffGraceUntil = Date.now() + 5000;
@@ -778,6 +842,7 @@ export function createRecipe(): RecipeDefinition {
 
       function onZoneChanged(motion: boolean, luminosity: number | null): void {
         if (stopped) return;
+        if (!motion) failsafeLatched = false;
 
         // Override mode: recipe is suspended, only track room vacancy
         if (overrideMode) {
@@ -816,6 +881,8 @@ export function createRecipe(): RecipeDefinition {
         }
 
         if (motion && !lightsOn) {
+          // Failsafe cut the lights and the PIR still says motion: stay off.
+          if (failsafeLatched) return;
           // If recipe had turned lights on but they're now off -> manual turn-off
           if (lightsOnByRecipe) {
             lightsOnByRecipe = false;
@@ -882,6 +949,8 @@ export function createRecipe(): RecipeDefinition {
         } else if (lightOn && motion) {
           cancelOffTimer();
           clearOffTimerState();
+          // Without this a stuck sensor leaves a hand-lit light on for ever.
+          startFailsafeTimer();
         } else if (!lightOn) {
           // Manual turn-off while motion active -> enter override mode
           // Must check BEFORE resetting lightsOnByRecipe
@@ -931,6 +1000,7 @@ export function createRecipe(): RecipeDefinition {
 
       function onButtonAction(): void {
         if (stopped) return;
+        failsafeLatched = false;
         if (ctx.helpers.isAnyLightOn(lightIds, ctx)) {
           lightsOnByRecipe = false;
           lastKnownLightOn = false;
@@ -987,6 +1057,40 @@ export function createRecipe(): RecipeDefinition {
         onZoneChanged(aggregatedData.motion, aggregatedData.luminosity);
       });
       unsubs.push(unsubZone);
+
+      // Listen to raw motion impulses (per device message, not deduped) to keep
+      // the failsafe at bay while a person is genuinely present. The zone OR can
+      // stay `true` without re-emitting a change (several PIRs covering the
+      // room), so resetting the failsafe only on zone changes let it fire mid
+      // presence. A stuck/dead sensor emits no more impulses, so the failsafe
+      // still triggers — that is the whole point of the safety auto-off.
+      if (motionSources.size > 0) {
+        const unsubImpulse = ctx.eventBus.onType("device.data.updated", (event) => {
+          if (stopped) return;
+          const deviceId = event.deviceId as string;
+          const key = event.key as string;
+          if (!deviceId || !key) return;
+          if (!motionSources.has(motionSourceKey(deviceId, key))) return;
+          if (!isMotionActive(event.value)) return;
+          // Two sensors, one stuck on: the zone never reports false, so the latch would
+          // hold for good. A real false->true edge of a sensor (its previous value was
+          // known and inactive; a stuck sensor re-reports true->true) is fresh presence.
+          if (
+            failsafeLatched &&
+            event.previous !== undefined &&
+            event.previous !== null &&
+            !isMotionActive(event.previous)
+          ) {
+            failsafeLatched = false;
+            const z = ctx.zoneAggregator.getByZoneId(zoneId);
+            onZoneChanged(z?.motion ?? false, z?.luminosity ?? null);
+          }
+          // Fresh evidence of presence. resetFailsafeTimer is a no-op when no
+          // failsafe is armed (lights off, or maxOnDuration disabled).
+          resetFailsafeTimer();
+        });
+        unsubs.push(unsubImpulse);
+      }
 
       // Listen to light state changes (for manual on/off)
       const unsubLight = ctx.eventBus.onType("equipment.data.changed", (event) => {
