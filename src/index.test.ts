@@ -84,8 +84,12 @@ function makeInstanceHarness() {
   };
 
   return {
+    emit,
     ctx: ctx as unknown as Parameters<ReturnType<typeof createRecipe>["createInstance"]>[1],
     isLightOn: () => lightPhysicallyOn,
+    setMotion: (v: boolean) => {
+      motion = v;
+    },
     /** Simulate the bulb publishing its state (value unchanged = a heartbeat). */
     reportLight(on: boolean) {
       lightPhysicallyOn = on;
@@ -139,6 +143,116 @@ describe("empty lux threshold (issue #307 regression)", () => {
 
     h.emitZone({ motion: true, luminosity: 1 });
 
+    expect(h.isLightOn()).toBe(true);
+    inst.stop();
+  });
+});
+
+describe("max-on failsafe with a PIR stuck on motion (latch)", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  function setup() {
+    const h = makeInstanceHarness();
+    const inst = createRecipe().createInstance(
+      { zone: ZONE, lights: [LIGHT], timeout: "2m", maxOnDuration: "5m", brightness: 100, buttons: ["btn"] },
+      h.ctx,
+    );
+    h.emitZone({ motion: true, luminosity: null }); // lights on, failsafe armed
+    expect(h.isLightOn()).toBe(true);
+    vi.advanceTimersByTime(5 * 60_000 + 10); // failsafe fires
+    expect(h.isLightOn()).toBe(false);
+    return { h, inst };
+  }
+
+  it("does not relight on a zone event inside the grace (its own OFF echo)", () => {
+    const { h, inst } = setup();
+    h.reportLight(false); // the echo of the failsafe OFF
+    h.emitZone({ motion: true, luminosity: 5 });
+    expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+
+  it("another sensor's real false->true edge relights; the stuck one's re-reports do not", () => {
+    const h = makeInstanceHarness();
+    const em = h.ctx.equipmentManager as unknown as Record<string, unknown>;
+    em.getByZone = () => [{ id: "pir-a" }, { id: "pir-b" }];
+    em.getDataBindingsWithValues = (id: string) => [
+      { alias: "motion", category: "motion", deviceId: id === "pir-a" ? "dev-a" : "dev-b", key: "occupancy" },
+    ];
+    const inst = createRecipe().createInstance(
+      { zone: ZONE, lights: [LIGHT], timeout: "2m", maxOnDuration: "5m", brightness: 100 },
+      h.ctx,
+    );
+    h.setMotion(true);
+    h.emitZone({ motion: true, luminosity: null });
+    vi.advanceTimersByTime(4 * 60_000);
+    h.emit("device.data.updated", { deviceId: "dev-b", key: "occupancy", value: true, previous: true });
+    vi.advanceTimersByTime(4 * 60_000);
+    expect(h.isLightOn()).toBe(true); // somebody is there: the failsafe waits
+    vi.advanceTimersByTime(60_000 + 6_000);
+    expect(h.isLightOn()).toBe(false);
+    h.emit("device.data.updated", { deviceId: "dev-a", key: "occupancy", value: true, previous: true });
+    expect(h.isLightOn()).toBe(false);
+    h.emit("device.data.updated", { deviceId: "dev-b", key: "occupancy", value: true, previous: false });
+    expect(h.isLightOn()).toBe(true);
+    inst.stop();
+  });
+
+  it("does not relight after the grace while motion is still true", () => {
+    const { h, inst } = setup();
+    vi.advanceTimersByTime(6000);
+    h.emitZone({ motion: true, luminosity: 5 });
+    expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+
+  it("relights once the zone has reported no motion, then motion", () => {
+    const { h, inst } = setup();
+    vi.advanceTimersByTime(6000);
+    h.emitZone({ motion: false, luminosity: 5 });
+    h.emitZone({ motion: true, luminosity: 5 });
+    expect(h.isLightOn()).toBe(true);
+    inst.stop();
+  });
+
+  it("a late ON echo inside the grace does not clear the latch (S9)", () => {
+    const { h, inst } = setup();
+    h.reportLight(true); // a second lamp's late ON echo, still inside the grace
+    h.reportLight(false);
+    vi.advanceTimersByTime(6000);
+    h.emitZone({ motion: true, luminosity: 5 });
+    expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+
+  it("a light switched on by hand while motion is true still gets the failsafe (S9)", () => {
+    const h = makeInstanceHarness();
+    const inst = createRecipe().createInstance(
+      { zone: ZONE, lights: [LIGHT], timeout: "2m", maxOnDuration: "5m", brightness: 100 },
+      h.ctx,
+    );
+    h.setMotion(true);
+    h.reportLight(true);
+    vi.advanceTimersByTime(5 * 60_000 + 10);
+    expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+
+  it("a light switched on then off by hand stays off while the sensor is stuck", () => {
+    const { h, inst } = setup();
+    vi.advanceTimersByTime(6_000);
+    h.reportLight(false); // the echo of the failsafe OFF
+    h.reportLight(true);
+    h.reportLight(false);
+    h.emitZone({ motion: true, luminosity: 5 });
+    expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+
+  it("a button press is not blocked by the latch", () => {
+    const { h, inst } = setup();
+    h.emit("equipment.data.changed", { equipmentId: "btn", alias: "action", value: "single" });
     expect(h.isLightOn()).toBe(true);
     inst.stop();
   });
