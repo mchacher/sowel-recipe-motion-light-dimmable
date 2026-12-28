@@ -108,6 +108,9 @@ const ROOT_ZONE_ID = "00000000-0000-0000-0000-000000000001";
  *  Turn-on: lux <= threshold.  Turn-off: lux > threshold * (1 + factor). */
 const LUX_HYSTERESIS_FACTOR = 0.1;
 
+/** How long a light may take to echo the recipe's own ON order. */
+const TURN_ON_GRACE_MS = 5000;
+
 // ============================================================
 // Internal types
 // ============================================================
@@ -570,6 +573,14 @@ export function createRecipe(): RecipeDefinition {
       let lastKnownLightOn = lightsOnByRecipe;
       /** Grace period: ignore light-off echoes for 5s after the recipe itself sends a turnOff */
       let turnOffGraceUntil = 0;
+      /** Lights the recipe has just ordered ON and that have not reported ON yet.
+       *  Until they do, or until the grace runs out, the state they show is the
+       *  one from before the order: it says nothing about a manual switch-off. */
+      const awaitingOnEcho = new Set<string>();
+      let turnOnGraceUntil = 0;
+      /** "Override active, ignoring" is logged once per override period, not on
+       *  every zone update. */
+      let overrideMotionLogged = false;
       /** Set by the max-on failsafe: a PIR stuck on keeps every zone event saying
        *  "motion", so the 5 s grace alone only delayed the relight (and did not
        *  cover the failsafe's own OFF echo: lightsOnByRecipe is already false
@@ -704,6 +715,7 @@ export function createRecipe(): RecipeDefinition {
       function clearOverrideMode(): void {
         if (!overrideMode) return;
         overrideMode = false;
+        overrideMotionLogged = false;
         ctx.state.delete("overrideMode");
       }
 
@@ -733,17 +745,35 @@ export function createRecipe(): RecipeDefinition {
         }
       }
 
+      function isAwaitingOnEcho(): boolean {
+        return awaitingOnEcho.size > 0 && Date.now() < turnOnGraceUntil;
+      }
+
+      /** State to set just before the recipe sends its own OFF orders. */
+      function markOwnTurnOff(): void {
+        lightsOnByRecipe = false;
+        lastKnownLightOn = false;
+        awaitingOnEcho.clear();
+        turnOffGraceUntil = Date.now() + 5000;
+        // A dimmer may report the levels of its off-transition.
+        brightnessGraceUntil = Date.now() + 5000;
+      }
+
       function turnOn(): void {
         lightsOnByRecipe = true;
         lastKnownLightOn = true;
+        // Before the orders: an echo may come back while they are being sent.
+        awaitingOnEcho.clear();
+        for (const id of lightIds) {
+          if (!ctx.helpers.isAnyLightOn([id], ctx)) awaitingOnEcho.add(id);
+        }
+        turnOnGraceUntil = Date.now() + TURN_ON_GRACE_MS;
         doTurnOn();
         startFailsafeTimer();
       }
 
       function turnOff(reason: string): void {
-        lightsOnByRecipe = false;
-        lastKnownLightOn = false;
-        turnOffGraceUntil = Date.now() + 5000;
+        markOwnTurnOff();
         const errors = ctx.helpers.turnOffLights(lightIds, ctx);
         if (errors.length > 0) {
           ctx.log(`Error turning off some lights: ${errors.join("; ")}`, "error");
@@ -756,9 +786,7 @@ export function createRecipe(): RecipeDefinition {
 
       function turnOffFailsafe(): void {
         failsafeLatched = true;
-        lightsOnByRecipe = false;
-        lastKnownLightOn = false;
-        turnOffGraceUntil = Date.now() + 5000;
+        markOwnTurnOff();
         const errors = ctx.helpers.turnOffLights(lightIds, ctx);
         if (errors.length > 0) {
           ctx.log(`Error turning off some lights: ${errors.join("; ")}`, "error");
@@ -821,9 +849,7 @@ export function createRecipe(): RecipeDefinition {
           offTimer = null;
           clearOffTimerState();
           if (ctx.helpers.isAnyLightOn(lightIds, ctx)) {
-            lightsOnByRecipe = false;
-            lastKnownLightOn = false;
-            turnOffGraceUntil = Date.now() + 5000;
+            markOwnTurnOff();
             ctx.helpers.turnOffLights(lightIds, ctx);
           }
           clearOverrideMode();
@@ -850,7 +876,10 @@ export function createRecipe(): RecipeDefinition {
             cancelOffTimer();
             clearOffTimerState();
             resetFailsafeTimer();
-            ctx.log("Motion detected but override mode active — ignoring");
+            if (!overrideMotionLogged) {
+              overrideMotionLogged = true;
+              ctx.log("Motion detected but override mode active — ignoring");
+            }
           } else if (!offTimer) {
             // Same edge-only guard as auto mode: arm the override-clear timer
             // once when motion ends, not on every subsequent no-motion event.
@@ -860,7 +889,9 @@ export function createRecipe(): RecipeDefinition {
         }
 
         // Normal (auto) mode
-        const lightsOn = ctx.helpers.isAnyLightOn(lightIds, ctx);
+        // A light the recipe has just ordered ON counts as on while its echo is on
+        // its way: any sensor of the zone can report in that window.
+        const lightsOn = ctx.helpers.isAnyLightOn(lightIds, ctx) || isAwaitingOnEcho();
 
         // Dynamic lux check: turn off if luminosity rose above threshold (with hysteresis)
         if (lightsOn && isBrightEnoughToTurnOff(luminosity)) {
@@ -925,10 +956,19 @@ export function createRecipe(): RecipeDefinition {
         // !motion && !lightsOn -> nothing to do
       }
 
-      function onLightChanged(value: unknown): void {
+      function onLightChanged(lightId: string, value: unknown): void {
         if (stopped) return;
 
         const lightOn = value === true || String(value).toUpperCase() === "ON";
+        if (lightOn) {
+          awaitingOnEcho.delete(lightId);
+        } else if (awaitingOnEcho.has(lightId) && isAwaitingOnEcho()) {
+          // Still the state from before our ON order, not somebody at the switch.
+          // Once the light has echoed ON, an OFF is a real one, grace or not.
+          return;
+        } else {
+          awaitingOnEcho.clear();
+        }
         // Ignore re-reports of the same state. Many devices periodically
         // re-publish "state: ON" even when nothing changed; without this guard
         // each heartbeat was treated as a fresh external turn-on and reset the
@@ -1002,9 +1042,7 @@ export function createRecipe(): RecipeDefinition {
         if (stopped) return;
         failsafeLatched = false;
         if (ctx.helpers.isAnyLightOn(lightIds, ctx)) {
-          lightsOnByRecipe = false;
-          lastKnownLightOn = false;
-          turnOffGraceUntil = Date.now() + 5000;
+          markOwnTurnOff();
           const errors = ctx.helpers.turnOffLights(lightIds, ctx);
           if (errors.length > 0) {
             ctx.log(`Error turning off some lights: ${errors.join("; ")}`, "error");
@@ -1096,7 +1134,7 @@ export function createRecipe(): RecipeDefinition {
       const unsubLight = ctx.eventBus.onType("equipment.data.changed", (event) => {
         if (!lightIds.includes(event.equipmentId as string)) return;
         if (event.alias !== "state") return;
-        onLightChanged(event.value);
+        onLightChanged(event.equipmentId as string, event.value);
       });
       unsubs.push(unsubLight);
 
@@ -1142,6 +1180,7 @@ export function createRecipe(): RecipeDefinition {
           overrideMode = false;
           lightsOnByRecipe = false;
           turnOffGraceUntil = 0;
+          awaitingOnEcho.clear();
           lastSentBrightness = null;
           brightnessGraceUntil = 0;
           ctx.state.delete("overrideMode");
