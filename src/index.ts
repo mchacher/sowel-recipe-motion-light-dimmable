@@ -248,24 +248,24 @@ function makeSlotFields(n: number): RecipeSlotDef[] {
   return [
     {
       id: `slot${n}Start`,
-      name: `Slot ${n} Start`,
-      description: `Start time for brightness slot ${n} (HH:MM)`,
+      name: "Start",
+      description: "When the time slot starts",
       type: "time",
       required: false,
       group: `slot${n}`,
     },
     {
       id: `slot${n}End`,
-      name: `Slot ${n} End`,
-      description: `End time for brightness slot ${n} (HH:MM)`,
+      name: "End",
+      description: "When the time slot ends",
       type: "time",
       required: false,
       group: `slot${n}`,
     },
     {
       id: `slot${n}Brightness`,
-      name: `Slot ${n} Brightness`,
-      description: `Brightness level during slot ${n} (1-254)`,
+      name: "Brightness",
+      description: "Replaces the default brightness during this time slot (1-254)",
       type: "number",
       required: false,
       constraints: { min: 1, max: 254 },
@@ -277,6 +277,10 @@ function makeSlotFields(n: number): RecipeSlotDef[] {
 // ============================================================
 // Recipe Definition
 // ============================================================
+
+const NAME = "Motion Light (Dimmable)";
+const DESCRIPTION =
+  "Turns on dimmable lights when motion is detected with brightness control. Supports up to 3 brightness time slots, manual brightness override detection, lux threshold, and button toggle.";
 
 export function createRecipe(): RecipeDefinition {
   const lightsSlot: RecipeSlotDef = {
@@ -299,9 +303,8 @@ export function createRecipe(): RecipeDefinition {
 
   return {
     id: "motion-light-dimmable",
-    name: "Motion Light (Dimmable)",
-    description:
-      "Turns on dimmable lights when motion is detected with brightness control. Supports up to 3 brightness time slots, manual brightness override detection, lux threshold, and button toggle.",
+    name: NAME,
+    description: DESCRIPTION,
 
     slots: [
       ...baseSlots(),
@@ -322,10 +325,21 @@ export function createRecipe(): RecipeDefinition {
     ],
 
     i18n: {
+      // The names are the definition's own: only the section titles need English,
+      // the app shows the raw group key ("slot1") without them.
+      en: {
+        name: NAME,
+        description: DESCRIPTION,
+        groups: {
+          slot1: "Time slot 1",
+          slot2: "Time slot 2",
+          slot3: "Time slot 3",
+        },
+      },
       fr: {
         name: "Lumière dimmable sur mouvement",
         description:
-          "Allume les lumières dimmables quand un mouvement est détecté avec contrôle de luminosité. Supporte jusqu'à 3 plages horaires de luminosité, détection de changement manuel, seuil de luminosité et boutons.",
+          "Allume les lumières dimmables quand un mouvement est détecté avec contrôle de luminosité. Supporte jusqu'à 3 créneaux horaires de luminosité, détection de changement manuel, seuil de luminosité et boutons.",
         slots: {
           zone: { name: "Zone", description: "Zone à surveiller" },
           lights: {
@@ -335,25 +349,25 @@ export function createRecipe(): RecipeDefinition {
           timeout: { name: "Délai", description: "Délai sans mouvement avant extinction" },
           brightness: {
             name: "Luminosité",
-            description: "Luminosité par défaut hors plages horaires (1-254)",
+            description: "Luminosité par défaut hors créneaux horaires (1-254)",
           },
-          slot1Start: { name: "Début", description: "Heure de début de la plage 1" },
-          slot1End: { name: "Fin", description: "Heure de fin de la plage 1" },
+          slot1Start: { name: "Début", description: "Heure de début du créneau" },
+          slot1End: { name: "Fin", description: "Heure de fin du créneau" },
           slot1Brightness: {
             name: "Luminosité",
-            description: "Luminosité pendant la plage 1 (1-254)",
+            description: "Remplace la luminosité par défaut pendant ce créneau (1-254)",
           },
-          slot2Start: { name: "Début", description: "Heure de début de la plage 2" },
-          slot2End: { name: "Fin", description: "Heure de fin de la plage 2" },
+          slot2Start: { name: "Début", description: "Heure de début du créneau" },
+          slot2End: { name: "Fin", description: "Heure de fin du créneau" },
           slot2Brightness: {
             name: "Luminosité",
-            description: "Luminosité pendant la plage 2 (1-254)",
+            description: "Remplace la luminosité par défaut pendant ce créneau (1-254)",
           },
-          slot3Start: { name: "Début", description: "Heure de début de la plage 3" },
-          slot3End: { name: "Fin", description: "Heure de fin de la plage 3" },
+          slot3Start: { name: "Début", description: "Heure de début du créneau" },
+          slot3End: { name: "Fin", description: "Heure de fin du créneau" },
           slot3Brightness: {
             name: "Luminosité",
-            description: "Luminosité pendant la plage 3 (1-254)",
+            description: "Remplace la luminosité par défaut pendant ce créneau (1-254)",
           },
           luxThreshold: {
             name: "Seuil lux (max)",
@@ -373,9 +387,9 @@ export function createRecipe(): RecipeDefinition {
           },
         },
         groups: {
-          slot1: "Plage 1",
-          slot2: "Plage 2",
-          slot3: "Plage 3",
+          slot1: "Créneau horaire 1",
+          slot2: "Créneau horaire 2",
+          slot3: "Créneau horaire 3",
         },
       },
     },
